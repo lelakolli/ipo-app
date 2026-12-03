@@ -37,6 +37,7 @@ DATA.mkdir(exist_ok=True)
 DB = Path(os.environ.get("IPO_DB", str(DATA / "ipo.db")))
 
 LOCK = threading.Lock()
+_BOOT_TS = time.time()          # fix #38 — lets /healthz report real uptime
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
       "Accept-Language": "en-US,en;q=0.9"}
@@ -3150,8 +3151,13 @@ def change_passcode(request: Request, b: dict = Body(...)):
 
 @app.get("/healthz")
 def healthz():
-    # public, ultra-light — used by uptime monitors to keep the free host awake
-    return {"ok": True, "time": ist_now().isoformat(timespec="seconds")}
+    # public, ultra-light — used by uptime monitors to keep the free host awake.
+    # fix #38: also report the running commit + process start, so "is the fix
+    # actually live?" can be answered from outside instead of guessed. Render
+    # injects RENDER_GIT_COMMIT_SHA on every deploy; locally it is empty.
+    return {"ok": True, "time": ist_now().isoformat(timespec="seconds"),
+            "commit": (os.environ.get("RENDER_GIT_COMMIT_SHA") or "")[:10],
+            "up_min": round((time.time() - _BOOT_TS) / 60, 1)}
 
 
 @app.get("/api/backup")
