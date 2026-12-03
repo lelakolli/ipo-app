@@ -38,6 +38,31 @@ DB = Path(os.environ.get("IPO_DB", str(DATA / "ipo.db")))
 
 LOCK = threading.Lock()
 _BOOT_TS = time.time()          # fix #38 — lets /healthz report real uptime
+BUILD = 38                      # fix #38 — bumped on every deploy: the fallback
+                                # marker when no git info is reachable at runtime
+
+
+def _git_head() -> str:
+    """fix #38 — best-effort running commit, for /healthz. Render does NOT
+    always inject RENDER_GIT_COMMIT_SHA (it was empty on the live instance), so
+    fall back to reading the clone's own git metadata. Returns "" when nothing
+    is available; /healthz must never break the uptime monitor."""
+    try:
+        sha = (os.environ.get("RENDER_GIT_COMMIT_SHA") or "").strip()
+        if sha:
+            return sha[:10]
+        git = Path(__file__).resolve().parent / ".git"
+        if git.is_file():                       # worktree: "gitdir: <path>"
+            git = Path(git.read_text().split(":", 1)[1].strip())
+        head = (git / "HEAD").read_text().strip()
+        if head.startswith("ref: "):
+            return (git / head[5:].strip()).read_text().strip()[:10]
+        return head[:10]
+    except Exception:
+        return ""
+
+
+_GIT_HEAD = _git_head()
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
       "Accept-Language": "en-US,en;q=0.9"}
@@ -3156,7 +3181,7 @@ def healthz():
     # actually live?" can be answered from outside instead of guessed. Render
     # injects RENDER_GIT_COMMIT_SHA on every deploy; locally it is empty.
     return {"ok": True, "time": ist_now().isoformat(timespec="seconds"),
-            "commit": (os.environ.get("RENDER_GIT_COMMIT_SHA") or "")[:10],
+            "build": BUILD, "commit": _GIT_HEAD,
             "up_min": round((time.time() - _BOOT_TS) / 60, 1)}
 
 
