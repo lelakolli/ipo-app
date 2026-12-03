@@ -650,13 +650,19 @@ def morning_brief():
                and st.get(a["ipo_id"]) == "open")
     if mand:
         todo.append(f"{mand} mandate{'s' if mand > 1 else ''} to approve")
-    awaiting = [nm[k] for k, v in st.items() if v == "result_pending"
-                and any(a["ipo_id"] == k and a["allotment"] == "pending" for a in apps_)]
-    if awaiting:
-        todo.append(f"results awaited: {awaiting[0]['name'][:14]}" +
-                    (f" +{len(awaiting) - 1}" if len(awaiting) > 1 else ""))
+    # fix #37: "results awaited" used to match ANY result_pending IPO with a
+    # stale pending row — he has ~185 of those on long-listed IPOs, so `todo`
+    # was never empty and the brief fired EVERY morning with nothing to say.
+    # Now it counts only results genuinely DUE TODAY (allotment_date == today).
+    due = [nm[k] for k, v in st.items() if v == "result_pending"
+           and nm[k].get("allotment_date") == today
+           and any(a["ipo_id"] == k and a["allotment"] == "pending" for a in apps_)]
+    if due:
+        todo.append(f"results due today: {due[0]['name'][:14]}" +
+                    (f" +{len(due) - 1}" if len(due) > 1 else ""))
 
     kv_set("push_held", "[]")
+    # nothing happened overnight AND nothing is due today -> stay completely silent
     if not held and not todo:
         return
     parts = []
@@ -667,8 +673,14 @@ def morning_brief():
         parts.append(f"{len(rest)} other overnight note{'s' if len(rest) > 1 else ''}")
     if todo:
         parts.append("Today: " + " · ".join(todo[:3]) + ("…" if len(todo) > 3 else ""))
-    title = (f"\U0001F3C6 YOU WON overnight — {len(wins)} IPO{'s' if len(wins) > 1 else ''}"
-             if wins else f"\U0001F305 {len(held)} overnight update{'s' if len(held) > 1 else ''}")
+    # fix #37: the title must never read "0 overnight updates". If nothing was
+    # held, the title comes from what today actually needs.
+    if wins:
+        title = f"\U0001F3C6 YOU WON overnight — {len(wins)} IPO{'s' if len(wins) > 1 else ''}"
+    elif held:
+        title = f"\U0001F305 {len(held)} overnight update{'s' if len(held) > 1 else ''}"
+    else:
+        title = f"\U0001F4CC Today: {todo[0][:40]}"
     send_push(title[:60], " | ".join(parts)[:220] or "Nothing new — have a good session.",
               kind="urgent")
 
