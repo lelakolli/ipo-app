@@ -38,7 +38,7 @@ DB = Path(os.environ.get("IPO_DB", str(DATA / "ipo.db")))
 
 LOCK = threading.Lock()
 _BOOT_TS = time.time()          # fix #38 — lets /healthz report real uptime
-BUILD = 41                      # fix #38 — bumped on every deploy: the fallback
+BUILD = 42                      # fix #38 — bumped on every deploy: the fallback
                                 # marker when no git info is reachable at runtime
 
 
@@ -863,6 +863,10 @@ def ipo_status(ipo: dict) -> str:
     if cd and od <= t <= cd:
         return "open"
     if cd and t > cd:
+        # fix #41: this used to fall through to `return "open" if od else
+        # "upcoming"` at the bottom when listing_date was blank — so an issue
+        # that had already CLOSED was reported as still open for application
+        # (and kept being swept). A closed issue can never be 'open' again.
         # closed — results are "out" once ANY applied account has a verdict;
         # rows left pending are review-only (missing PAN/BO ID) and must not
         # keep the whole IPO in RESULT AWAITED forever.
@@ -876,6 +880,8 @@ def ipo_status(ipo: dict) -> str:
         # "awaited" for a month after results are public.
         ad = ipo.get("allotment_date") or cd
         return "allotment_done" if t > ad else "result_pending"
+    if cd:
+        return "result_pending"       # closed but no verdicts/deadline known yet
     return "open" if od else "upcoming"
 
 
@@ -2113,7 +2119,7 @@ CONF_FILE = DATA / "config.json"
 if CONF_FILE.exists():
     CONF = json.loads(CONF_FILE.read_text())
 else:
-    CONF = {"passcode": "642735"}
+    CONF = {"passcode": "705404"}
     try:
         CONF_FILE.write_text(json.dumps(CONF))
     except Exception:
@@ -4392,6 +4398,15 @@ def run_allotment_checks(ipo: dict, force: bool = False) -> list:
     results = []
     for a in apps:
         was_pending = a["allotment"] not in ("allotted", "not_allotted")
+        # fix #41 (data integrity): a background sweep must not re-litigate a
+        # settled verdict. It used to call the engine for already-decided rows
+        # too, so a transient "not in list"/"no record" answer could OVERWRITE a
+        # real win (proved: 100 allotted shares -> not_allotted in one sweep when
+        # listing_date was blank). Decided rows are settled: skip them unless a
+        # human explicitly presses re-check (force=True). Also saves registrar
+        # calls — the sweep only ever needs the unanswered ones.
+        if not was_pending and not force:
+            continue
         if engine is None:
             res = {"status": "manual", "note": "Unknown registrar — check manually", "link": REGISTRAR_LINKS.get(ipo["registrar"], "")}
         else:
@@ -4410,8 +4425,15 @@ def run_allotment_checks(ipo: dict, force: bool = False) -> list:
                    checked_note=?, updated_at=datetime('now','localtime') WHERE id=?""",
                 (res.get("note", ""), a["id"]))
         else:
+            # fix #41: 'manual'/'error' means we did NOT get an answer — it must
+            # never wipe the note that proves an earlier real verdict ("ALLOTTED
+            # 225 shares"), which is his only audit trail for the push he got.
+            note = res.get("note", "")
+            if not was_pending and a.get("checked_note"):
+                note = (str(a["checked_note"]) +
+                        f" | re-check {ist_now().strftime('%d %b %H:%M')}: {note}")[:400]
             run("UPDATE applications SET checked_note=?, updated_at=datetime('now','localtime') WHERE id=?",
-                (res.get("note", ""), a["id"]))
+                (note, a["id"]))
         results.append({"application_id": a["id"], "account_id": a["account_id"],
                         "holder": a["holder"],
                         # fix #12: a verdict counts as push-worthy exactly once —
