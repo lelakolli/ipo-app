@@ -1,4 +1,4 @@
-const CACHE = 'ipo-center-v42';
+const CACHE = 'ipo-center-v43';   // fix #47: bumped — v42 shells were hiding UI updates
 const SHELL = ['/', '/manifest.json', '/static/icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -12,6 +12,12 @@ self.addEventListener('activate', (e) => {
     caches.keys()
       .then((names) => Promise.all(names.filter((n) => n !== CACHE).map((n) => caches.delete(n))))
       .then(() => clients.claim())
+      .then(() => clients.matchAll({ type: 'window', includeUncontrolled: true }))
+      .then((list) => {
+        // fix #47: a new cache version means this page may be running old code.
+        // Ask open windows to reload once so the UI is never stale after a deploy.
+        for (const c of list) { try { c.postMessage({ type: 'ipo-reload', cache: CACHE }); } catch (_) {} }
+      })
   );
 });
 
@@ -35,6 +41,10 @@ self.addEventListener('fetch', (e) => {
         }
         // fix #31: a sleeping/waking host answers 5xx. Serve the cached shell so
         // the user sees the app (which retries) instead of a browser error page.
+        // fix #47: ONLY as a fallback — and never let a cached shell outlive the
+        // network. The old build could serve a v42 page for days while the
+        // server had long since changed, which is why he could not see the
+        // Telegram setup or a fresh bell.
         if (resp.status >= 500) {
           return caches.match(e.request).then((hit) => hit || caches.match('/').then((h2) => h2 || resp));
         }

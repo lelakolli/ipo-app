@@ -615,6 +615,21 @@ function renderDash(){
   const unreal=apps.reduce((s,a)=>s+unrealPnl(a,ipoById(a.ipo_id)||{cmp:0}),0);
   const openIpos=S.ipos.filter(i=>i.status==='open');
 
+  // fix #47 — the Telegram setup used to live ONLY inside the 🔔 drawer, which
+  // is display:none until the bell is tapped. He went looking for it and found
+  // nothing. If Telegram is not connected yet, the dashboard says so out loud.
+  const tgCard = (window.TG && window.TG.ready) ? '' : `
+    <div class="card" style="border-color:var(--acc)">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <b>✈️ Turn on Telegram alerts</b>
+        <button class="btn sm" onclick="openTelegram()">Set up</button>
+      </div>
+      <div class="mut" style="font-size:11px;padding-top:6px">
+        Phone notifications can be delayed while the phone sleeps. Telegram keeps every result
+        in a chat you can open any time — results go to both. Takes 60 seconds.
+      </div>
+    </div>`;
+
   // action items
   const acts=[];
   // fix #29: the core feature must never fail INVISIBLY (BLS Polymers result
@@ -679,6 +694,7 @@ function renderDash(){
   </div>`;
 
   el.innerHTML=`
+  ${tgCard}
   ${todayStrip}
   ${todayActs}
   <div class="grid-kpi">
@@ -1508,6 +1524,12 @@ async function loadTelegram(){
     </div>
     <div id="tg-found" style="padding-top:8px"></div>`;
 }
+window.openTelegram=()=>{
+  const d=document.getElementById('alert-drawer');
+  if(d && !d.classList.contains('show')) toggleAlerts();
+  loadTelegram();
+  setTimeout(()=>{const b=document.getElementById('tg-body');
+    if(b) b.scrollIntoView({behavior:'smooth',block:'center'});},250);};
 window.tgSaveToken=async()=>{
   const v=(document.getElementById('tg-token').value||'').trim();
   if(!v) return toast('Paste the token first',1);
@@ -1813,7 +1835,16 @@ const bootTry=async()=>{
 };
 bootTry();
 if('serviceWorker'in navigator){
-  navigator.serviceWorker.register('/sw.js').catch(()=>{});
+  // fix #47: accept the worker's "new version installed" nudge and reload ONCE,
+  // so an open tab can never keep running yesterday's UI after a deploy.
+  navigator.serviceWorker.register('/sw.js').then(r=>{
+    try{
+      navigator.serviceWorker.addEventListener('message',ev=>{
+        if(ev.data&&ev.data.type==='ipo-reload'&&!sessionStorage.getItem('ipoReloaded')){
+          sessionStorage.setItem('ipoReloaded','1');location.reload();}});
+      r.addEventListener('updatefound',()=>{try{r.update();}catch(_){}});
+    }catch(_){}
+  }).catch(()=>{});
   // auto-reload once when a new service worker takes over (picks up app updates itself)
   let _swReloaded=false;
   navigator.serviceWorker.addEventListener('controllerchange',()=>{if(_swReloaded)return;_swReloaded=true;location.reload();});
