@@ -38,7 +38,7 @@ DB = Path(os.environ.get("IPO_DB", str(DATA / "ipo.db")))
 
 LOCK = threading.Lock()
 _BOOT_TS = time.time()          # fix #38 — lets /healthz report real uptime
-BUILD = 43                      # fix #38 — bumped on every deploy: the fallback
+BUILD = 44                      # fix #38 — bumped on every deploy: the fallback
                                 # marker when no git info is reachable at runtime
 
 
@@ -2119,7 +2119,7 @@ CONF_FILE = DATA / "config.json"
 if CONF_FILE.exists():
     CONF = json.loads(CONF_FILE.read_text())
 else:
-    CONF = {"passcode": "421488"}
+    CONF = {"passcode": "393038"}
     try:
         CONF_FILE.write_text(json.dumps(CONF))
     except Exception:
@@ -4521,14 +4521,25 @@ def flush_undelivered_verdicts() -> list:
     except Exception:
         pend = {}
     done = []
+    kept = dict(pend)
     for ipo_id, p in list(pend.items()):
+        # fix #42c: the retry queue must obey the same rules as the live path.
+        # A queued MISS must not be re-pushed after he switches allotment news
+        # off (a WIN is never negotiable and still goes).
+        if p.get("kind") == "miss" and not push_prefs().get("allotment", True):
+            kept.pop(ipo_id, None)
+            continue
         if _quiet_now() and push_prefs().get("quiet", True) and p.get("kind") == "win":
             # do NOT retry loop overnight: leave it for the brief, which names it
             _win_note_for_brief(p.get("title", ""))
             continue
         if send_push(p.get("title", ""), p.get("body", ""), kind="urgent"):
-            kv_set("verdict_unsent", json.dumps({k: v for k, v in pend.items() if k != ipo_id}))
+            kept.pop(ipo_id, None)
             done.append(ipo_id)
+    # fix #42c: write the MUTATED queue once. The old code rebuilt each write
+    # from the original snapshot, so an entry cleared a moment earlier came back.
+    if kept != pend:
+        kv_set("verdict_unsent", json.dumps(kept))
     if done:
         kv_set("push_last_delivery", json.dumps({"at": ist_now().strftime("%Y-%m-%d %H:%M"),
                                                  "retried": done}))
