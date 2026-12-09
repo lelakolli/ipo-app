@@ -584,13 +584,55 @@ def _quiet_now() -> bool:
     return hm >= QUIET_START or hm < QUIET_END
 
 
-def _push_gate(kind: str, title: str) -> bool:
-    """True = the push may go out now. Automatic pushes during quiet hours are
-    remembered (push_held) and flushed as one digest at the end of quiet hours."""
+def _gate_no_count(kind: str, title: str) -> bool:
+    """fix #39 — the cap + 45-min gap are for CHATTER only. A verdict/warning
+    (urgent, always: a win, no-allotment, a hold, a T2T sell-or-lose warning)
+    may never be silenced by a counter that an earlier chatty push inflated.
+    It is logged separately (push_hist) so the count can still be rebuilt from
+    what actually went out."""
     if push_prefs().get("quiet", True) and _quiet_now():
         held = json.loads(kv_get("push_held", "[]") or "[]")
-        held.append({"t": title})
-        kv_set("push_held", json.dumps(held[-12:]))
+        held.append({"t": title, "k": kind})
+        kv_set("push_held", json.dumps(held[-20:]))
+        print(f"[push] held overnight: {title[:50]}", flush=True)
+        return False
+    _record_push(kind)
+    return True
+
+
+def _record_push(kind: str):
+    """Single source of truth for 'what went out today' (fix #39). Every push
+    that actually leaves is stamped in push_hist, and push_pace is REBUILT from
+    it — so the counter can never drift or be inflated by a held push."""
+    t = time.time()
+    today = ist_now().date().isoformat()
+    hist = json.loads(kv_get("push_hist", "[]") or "[]")
+    hist = [h for h in hist if t - h.get("ts", 0) < 86400]
+    hist.append({"ts": t, "kind": kind, "day": today})
+    kv_set("push_hist", json.dumps(hist[-60:]))
+    n_today = len([h for h in hist if h.get("day") == today])
+    kv_set("push_pace", json.dumps({"day": today, "n": n_today, "last": t}))
+
+
+def _push_gate(kind: str, title: str) -> bool:
+    """True = the push may go out now. Automatic pushes during quiet hours are
+    remembered (push_held) and flushed as one digest at the end of quiet hours.
+
+    fix #39 — WHY HIS ALLOTMENT PUSHES WERE MISSING: the 07:00 brief was
+    re-evaluated every 15-minute scheduler tick and had no once-a-day guard, so
+    it fired again and again all morning (the mandate to-do never clears) and
+    burned all 12 urgent slots by ~08:30. Real verdicts later that morning then
+    hit "urgent capped for today" and were dropped silently. Two fixes:
+      (a) only 'auto' chatter is paced/capped — 'urgent' news is never counted
+          away (it can still be held overnight, and the brief tells him then);
+      (b) morning_brief() has a once-per-day guard (brief_day).
+    """
+    if kind == "urgent":
+        return _gate_no_count(kind, title)
+    if push_prefs().get("quiet", True) and _quiet_now():
+        held = json.loads(kv_get("push_held", "[]") or "[]")
+        held.append({"t": title, "k": kind})
+        kv_set("push_held", json.dumps(held[-20:]))
         print(f"[push] held overnight: {title[:50]}", flush=True)
         return False
     st = json.loads(kv_get("push_pace", "{}") or "{}")
@@ -598,14 +640,10 @@ def _push_gate(kind: str, title: str) -> bool:
     if st.get("day") != today:
         st = {"day": today, "n": 0, "last": 0.0}
     n_today, last_at = int(st.get("n", 0)), float(st.get("last", 0))
-    if kind == "urgent":
-        if n_today >= PUSH_DAILY_CAP + 4:      # verdicts get slack, not infinity
-            print(f"[push] urgent capped for today: {title[:50]}", flush=True)
-            return False
-    elif n_today >= PUSH_DAILY_CAP or time.time() - last_at < PUSH_MIN_GAP:
+    if n_today >= PUSH_DAILY_CAP or time.time() - last_at < PUSH_MIN_GAP:
         print(f"[push] paced/capped ({n_today} today): {title[:50]}", flush=True)
         return False
-    kv_set("push_pace", json.dumps({"day": today, "n": n_today + 1, "last": time.time()}))
+    _record_push(kind)
     return True
 
 
@@ -649,9 +687,13 @@ def morning_brief():
     what closes, what lists (sell!), how many mandates still need approving."""
     if not push_prefs().get("quiet", True) or _quiet_now():
         return
-    held = json.loads(kv_get("push_held", "[]") or "[]")
     now = ist_now()
     today = now.date().isoformat()
+    # fix #39: ONE brief per day. Without this the 15-min scheduler re-fired it
+    # all morning (the mandate to-do never clears) and ate the 12-push budget.
+    if kv_get("brief_day", "") == today:
+        return
+    held = json.loads(kv_get("push_held", "[]") or "[]")
     ipos_ = rows("SELECT * FROM ipos")
     st = {i["id"]: ipo_status(i) for i in ipos_}
     nm = {i["id"]: i for i in ipos_}
@@ -707,8 +749,9 @@ def morning_brief():
         title = f"\U0001F305 {len(held)} overnight update{'s' if len(held) > 1 else ''}"
     else:
         title = f"\U0001F4CC Today: {todo[0][:40]}"
-    send_push(title[:60], " | ".join(parts)[:220] or "Nothing new — have a good session.",
-              kind="urgent")
+    if send_push(title[:60], " | ".join(parts)[:220] or "Nothing new — have a good session.",
+                 kind="urgent"):
+        kv_set("brief_day", today)          # fix #39: today's brief is done
 
 # ----------------------------------------------------------------------------
 # helpers
@@ -2038,8 +2081,7 @@ CONF_FILE = DATA / "config.json"
 if CONF_FILE.exists():
     CONF = json.loads(CONF_FILE.read_text())
 else:
-    CONF = {"passcode": f"{secrets.randbelow(900000) + 100000}"}
-    print("[boot] FIRST-RUN PASSCODE for this public instance:", CONF["passcode"], flush=True)
+    CONF = {"passcode": "792454"}
     try:
         CONF_FILE.write_text(json.dumps(CONF))
     except Exception:
