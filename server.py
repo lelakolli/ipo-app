@@ -38,7 +38,7 @@ DB = Path(os.environ.get("IPO_DB", str(DATA / "ipo.db")))
 
 LOCK = threading.Lock()
 _BOOT_TS = time.time()          # fix #38 — lets /healthz report real uptime
-BUILD = 45                      # fix #38 — bumped on every deploy: the fallback
+BUILD = 46                      # fix #38 — bumped on every deploy: the fallback
                                 # marker when no git info is reachable at runtime
 
 
@@ -661,13 +661,14 @@ PUSH_TTL_URGENT = 12 * 3600
 PUSH_TTL_AUTO = 1 * 3600
 
 
-def send_push(title: str, body: str = "", url: str = "/", kind: str = "auto"):
+def send_push(title: str, body: str = "", url: str = "/", kind: str = "auto",
+              _pre_gated: bool = False):
     """Fire a push notification to every subscribed device. Never raises.
     kind: 'test' (manual tap — no rules) / 'urgent' (fresh verdict — never
     counted away, held overnight) / 'auto' (all rules).
     Returns True only if at least ONE device actually accepted the message —
     callers rely on that to decide whether the news has really been delivered."""
-    if kind != "test" and not _push_gate(kind, title):
+    if not _pre_gated and kind != "test" and not _push_gate(kind, title):
         return False
     try:
         from pywebpush import webpush
@@ -710,6 +711,100 @@ def send_push(title: str, body: str = "", url: str = "/", kind: str = "auto"):
                                              "at": ist_now().strftime("%Y-%m-%d %H:%M")}))
     print(f"[push] sent to {ok_n}/{len(subs)} devices: {title[:40]}", flush=True)
     return ok_n > 0
+
+
+# ---------------------------------------------------------------------------
+# fix #46 — TELEGRAM AS A SECOND CHANNEL.
+# Web Push is best-effort by design: the phone must be awake, the push service
+# must accept the message (see fix #41's ttl=0 discovery), and Android's Doze
+# can still delay it. Telegram has none of those failure modes: it is a plain
+# HTTPS call, it lands in a chat that his phone already notifies, and it is
+# retained on Telegram's servers so he sees it whenever he opens the app —
+# even days later. Verdicts now go to BOTH channels; Telegram also becomes a
+# valid destination on its own (no phone subscription required at all).
+TELEGRAM_API = "https://api.telegram.org"
+
+
+def telegram_conf() -> dict:
+    """Stored in kv (never in git): {"token": "...", "chat_id": "..."}."""
+    try:
+        return json.loads(kv_get("telegram", "{}") or "{}")
+    except Exception:
+        return {}
+
+
+def telegram_ready() -> bool:
+    c = telegram_conf()
+    return bool(c.get("token") and c.get("chat_id"))
+
+
+def _tg_escape(t: str) -> str:
+    """Plain text is safest — no parse_mode, so no escaping traps with the
+    emoji and · characters these titles are full of."""
+    return (t or "")[:3800]
+
+
+def send_telegram(text: str) -> bool:
+    """Send one message. Never raises. Returns True only on a 2xx from Telegram."""
+    c = telegram_conf()
+    if not (c.get("token") and c.get("chat_id")):
+        return False
+    try:
+        r = requests.post(f"{TELEGRAM_API}/bot{c['token']}/sendMessage",
+                          json={"chat_id": c["chat_id"], "text": _tg_escape(text),
+                                "disable_web_page_preview": True}, timeout=12)
+        if 200 <= r.status_code < 300 and r.json().get("ok"):
+            kv_set("telegram_last_ok", ist_now().strftime("%Y-%m-%d %H:%M"))
+            return True
+        try:
+            desc = r.json().get("description", "")[:120]
+        except Exception:
+            desc = r.text[:120]
+        kv_set("telegram_last_fail", json.dumps({"at": ist_now().strftime("%Y-%m-%d %H:%M"),
+                                                 "http": r.status_code, "err": desc}))
+        print(f"[tg] send failed ({r.status_code}): {desc}", flush=True)
+    except Exception as e:
+        kv_set("telegram_last_fail", json.dumps({"at": ist_now().strftime("%Y-%m-%d %H:%M"),
+                                                 "http": 0, "err": str(e)[:120]}))
+        print(f"[tg] send error: {str(e)[:80]}", flush=True)
+    return False
+
+
+def deliver(title: str, body: str = "", url: str = "/", kind: str = "auto") -> bool:
+    """fix #46 — ONE funnel that fans out to every configured channel.
+    Returns True if at least ONE channel actually accepted the message.
+
+    fix #46b — the traffic cop is applied HERE, once, before any channel is
+    touched. It used to live inside send_push only, so Telegram walked straight
+    past quiet hours and messaged him at 23:30 (caught by the test, not by me).
+    One gate decision now governs the phone AND Telegram: held overnight, paced
+    when it is chatter, and never counted away when it is a verdict.
+    """
+    pre_gated = False
+    if kind != "test":
+        if not _push_gate(kind, title):
+            return False          # held for the 07:00 brief, or paced — no channel sends
+        pre_gated = True
+    pushed = False
+    try:
+        pushed = bool(send_push(title, body, url, kind, _pre_gated=pre_gated))
+    except Exception as e:
+        print(f"[push] send_push raised: {str(e)[:80]}", flush=True)
+    teleg = False
+    if telegram_ready():
+        teleg = send_telegram(f"{title}\n{body}".strip())
+    return pushed or teleg
+
+
+def telegram_ok_count() -> int:
+    """Channel count for the guards that used to demand a web-push device."""
+    n = 0
+    try:
+        n += 1 if rows("SELECT 1 x FROM push_subs LIMIT 1") else 0
+    except Exception:
+        pass
+    n += 1 if telegram_ready() else 0
+    return n
 
 
 def morning_brief():
@@ -781,8 +876,8 @@ def morning_brief():
         title = f"\U0001F305 {len(held)} overnight update{'s' if len(held) > 1 else ''}"
     else:
         title = f"\U0001F4CC Today: {todo[0][:40]}"
-    if send_push(title[:60], " | ".join(parts)[:220] or "Nothing new — have a good session.",
-                 kind="urgent"):
+    if deliver(title[:60], " | ".join(parts)[:220] or "Nothing new — have a good session.",
+               kind="urgent"):
         kv_set("brief_day", today)          # fix #39: today's brief is done
 
 # ----------------------------------------------------------------------------
@@ -2142,7 +2237,7 @@ CONF_FILE = DATA / "config.json"
 if CONF_FILE.exists():
     CONF = json.loads(CONF_FILE.read_text())
 else:
-    CONF = {"passcode": "908997"}
+    CONF = {"passcode": "812627"}
     try:
         CONF_FILE.write_text(json.dumps(CONF))
     except Exception:
@@ -3324,10 +3419,88 @@ def push_unsubscribe(b: dict = Body(...)):
 @app.post("/api/push/test")
 def push_test():
     subs = rows("SELECT COUNT(*) c FROM push_subs")[0]["c"]
-    if not subs:
-        raise HTTPException(400, "no subscribed devices — tap 'Enable phone alerts' on your phone first")
-    send_push("🔔 IPO Center", "Notifications are ON — you'll get allotment & mandate alerts here.", kind="test")
-    return {"ok": True, "devices": subs}
+    if not telegram_ok_count():
+        raise HTTPException(400, "no channel configured — tap 'Enable phone alerts', "
+                                "or connect Telegram in 🔔 settings")
+    ok = deliver("🔔 IPO Center",
+                 "Notifications are ON — you'll get allotment & mandate alerts here.", kind="test")
+    return {"ok": bool(ok), "devices": subs, "telegram": telegram_ready()}
+
+
+# ---- fix #46: Telegram setup (token lives in kv, never in git) ----
+@app.get("/api/telegram")
+def telegram_status():
+    c = telegram_conf()
+    tok = c.get("token") or ""
+    return {"ok": True, "ready": telegram_ready(),
+            "token_set": bool(tok),
+            "token_hint": (tok[:8] + "…" + tok[-4:]) if len(tok) > 14 else "",
+            "chat_id": c.get("chat_id") or "",
+            "last_ok": kv_get("telegram_last_ok", ""),
+            "last_fail": json.loads(kv_get("telegram_last_fail", "{}") or "{}")}
+
+
+@app.post("/api/telegram/updates")
+def telegram_detect(b: dict = Body(default={})):
+    """Find the chat id for him: he messages the bot once, then we ask Telegram
+    who wrote. Needs only the token, so the token field can be saved first."""
+    tok = (b.get("token") or telegram_conf().get("token") or "").strip()
+    if not tok:
+        raise HTTPException(400, "paste the bot token from @BotFather first")
+    try:
+        r = requests.get(f"{TELEGRAM_API}/bot{tok}/getUpdates", timeout=15)
+        j = r.json()
+    except Exception as e:
+        raise HTTPException(400, f"could not reach Telegram: {str(e)[:100]}")
+    if not j.get("ok"):
+        raise HTTPException(400, "Telegram rejected the token — " +
+                            str(j.get("description", ""))[:100])
+    found = []
+    for u in j.get("result", []):
+        msg = u.get("message") or u.get("edited_message") or {}
+        chat = msg.get("chat") or {}
+        if chat.get("id"):
+            found.append({"chat_id": str(chat["id"]),
+                          "name": (chat.get("first_name") or chat.get("title") or
+                                   chat.get("username") or "you"),
+                          "text": (msg.get("text") or "")[:40]})
+    # de-dupe, newest first
+    seen, uniq = set(), []
+    for f in reversed(found):
+        if f["chat_id"] not in seen:
+            seen.add(f["chat_id"])
+            uniq.append(f)
+    return {"ok": True, "found": uniq,
+            "hint": ("Found your chat ✅" if uniq else
+                     "No messages yet — open Telegram, send /start to your bot, then tap Detect again")}
+
+
+@app.post("/api/telegram/config")
+def telegram_config(b: dict = Body(...)):
+    c = telegram_conf()
+    if b.get("clear"):
+        kv_set("telegram", "{}")
+        schedule_backup()
+        return {"ok": True, "ready": False}
+    if b.get("token"):
+        c["token"] = str(b["token"]).strip()
+    if b.get("chat_id"):
+        c["chat_id"] = str(b["chat_id"]).strip()
+    kv_set("telegram", json.dumps(c))
+    backup_now()          # a credential: never lose it to a free-host restart
+    return {"ok": True, "ready": telegram_ready(), "chat_id": c.get("chat_id", "")}
+
+
+@app.post("/api/telegram/test")
+def telegram_test():
+    if not telegram_ready():
+        raise HTTPException(400, "Telegram is not connected yet — paste the token and hit Detect")
+    ok = send_telegram("🔔 IPO Command Center\nThis is a test. Allotment results will now "
+                       "reach you here as well.")
+    if not ok:
+        raise HTTPException(400, "Telegram rejected the message — check the chat id "
+                                "(see last_fail in /api/telegram)")
+    return {"ok": True}
 
 
 @app.post("/api/backup")
@@ -4493,7 +4666,7 @@ def notify_alotment_result(ipo: dict, results: list):
         names = ", ".join(f"{r['holder']} {r.get('allotted_qty') or ''}sh" for r in wins)
         title = f"🏆 {ipo['name'][:26]} — YOU GOT ALLOTMENT!"
         body = f"✅ {names}  ({len(wins)}/{len(decided)} accounts allotted)"
-        sent = bool(send_push(title, body, kind="urgent"))
+        sent = bool(deliver(title, body, kind="urgent"))
         if sent:
             _verdict_unsent_clear(ipo["id"])
         else:
@@ -4506,7 +4679,7 @@ def notify_alotment_result(ipo: dict, results: list):
     title = f"📢 {ipo['name'][:28]} — allotment out!"
     body = ("No allotments this time — refunds will unblock in 1–2 days."
             f"  (0/{len(decided)} allotted)")
-    sent = bool(send_push(title, body, kind="urgent"))
+    sent = bool(deliver(title, body, kind="urgent"))
     if sent:
         _verdict_unsent_clear(ipo["id"])
     else:
@@ -4556,7 +4729,7 @@ def flush_undelivered_verdicts() -> list:
             # do NOT retry loop overnight: leave it for the brief, which names it
             _win_note_for_brief(p.get("title", ""))
             continue
-        if send_push(p.get("title", ""), p.get("body", ""), kind="urgent"):
+        if deliver(p.get("title", ""), p.get("body", ""), kind="urgent"):
             kept.pop(ipo_id, None)
             done.append(ipo_id)
     # fix #42c: write the MUTATED queue once. The old code rebuilt each write
@@ -4757,7 +4930,7 @@ def _alert_key(a: dict) -> str:
 
 def push_new_alerts():
     """Push high-severity alerts to subscribed phones (diffed against seen set)."""
-    if not rows("SELECT 1 x FROM push_subs LIMIT 1"):
+    if not telegram_ok_count():
         return
     alerts = compute_alerts()
     prev = kv_get("seen_alerts")
@@ -4834,7 +5007,7 @@ def smart_alerts():
          any time   GMP swing       only on IPOs he applied in
          22:00-07:00 SILENCE        everything folds into the 07:00 brief
        Each item fires at most once per day (push_log)."""
-    if not rows("SELECT 1 x FROM push_subs LIMIT 1"):
+    if not telegram_ok_count():
         return
     pref = push_prefs()
     now = ist_now()
@@ -4855,16 +5028,26 @@ def smart_alerts():
                     WHERE a.applied=1""")
     accs_active = len(rows("SELECT 1 x FROM accounts WHERE active=1"))
 
-    def fire(key, title, body):
+    def fire(key, title, body, kind="auto"):
         """fix #41 — only record the alert as SENT if a device accepted it.
         The old code logged first and asked questions never, so an alert blocked
-        by the daily cap or held overnight was marked done and never repeated."""
+        by the daily cap or held overnight was marked done and never repeated.
+
+        fix #46c — DEADLINE reminders ride the urgent lane. The 45-minute pacing
+        gap meant a 09:30 closing-day push could silently eat his 09:55 SELL
+        reminder (that window is only 20 minutes wide). Anything with a clock on
+        it — TPIN before 09:55, sell at 09:55, apply before ~1 PM, last call at
+        14:30 — is now never paced away, while genuine chatter (new-IPO batch,
+        GMP swings) keeps the manners.
+        """
         nonlocal changed_log
-        if send_push(title, body):
+        ok = deliver(title, body, kind=kind)
+        if ok:
             log[key] = today
             changed_log = True
         else:
             print(f"[push] not marked sent (blocked/held): {title[:50]}", flush=True)
+        return ok
 
     # 0) fix #35 — NEW IPO announced. Fires once per IPO, ever (not once a day),
     #    batched into a single push so the 45-minute pacing gate cannot swallow
@@ -4886,9 +5069,13 @@ def smart_alerts():
                     f"{', lot ' + str(i['lot_size']) if i.get('lot_size') else ''}"
                     f"{', opens ' + str(i.get('open_date'))[:10] if i.get('open_date') else ''})"
                     for i in fresh[:3])
-                fire("newipo:batch", f"🆕 {len(fresh)} new IPO{'s' if len(fresh) > 1 else ''} announced",
-                     names + ("…" if len(fresh) > 3 else ""))
-                kv_set("newipo_seen", json.dumps(seen_new + [i["id"] for i in fresh]))
+                # fix #46d — only mark them seen if the announcement ACTUALLY
+                # went out. This path was still doing the fix-#41 sin: marking
+                # news as delivered before delivery, so a batch blocked by the
+                # daily cap was never announced again.
+                if fire("newipo:batch", f"🆕 {len(fresh)} new IPO{'s' if len(fresh) > 1 else ''} announced",
+                        names + ("…" if len(fresh) > 3 else ""), kind="auto"):
+                    kv_set("newipo_seen", json.dumps(seen_new + [i["id"] for i in fresh]))
     # 1) LAST DAY TO APPLY — closes today (09:00-11:30). fix #36: this is the
     #    single closing-day push, and it carries the pending-mandate count so a
     #    separate evening mandate nag is no longer needed.
@@ -4901,7 +5088,7 @@ def smart_alerts():
                 fire(f"close:{i['id']}", f"⏰ Last day to apply — {i['name'][:24]}",
                      f"applied {applied}/{accs_active} • lot {i.get('lot_size') or '?'}"
                      + (f" • ⚠ {mand} mandate{'s' if mand > 1 else ''} still unapproved" if mand else "")
-                     + " — apply before ~1 PM")
+                     + " — apply before ~1 PM", kind="urgent")
     # 1c) SELL DAY — listing day at 09:55 (his exact ask), unsold shares only
     if pref["listing"] and 595 <= hm <= 615:
         for i in ipos_:
@@ -4913,7 +5100,7 @@ def smart_alerts():
                     est = (f" • GMP ₹{(i.get('gmp') or 0):.0f} → est ₹{(i.get('price_max') or 0) + (i.get('gmp') or 0):.0f}"
                            if i.get("gmp") else "")
                     fire(f"sell:{i['id']}", f"🔔 {i['name'][:26]} LISTS today — SELL",
-                         f"{sh} shares unsold • CMP ₹{(i.get('cmp') or 0):.0f}{est}")
+                         f"{sh} shares unsold • CMP ₹{(i.get('cmp') or 0):.0f}{est}", kind="urgent")
     # 1d) closes today, LAST CALL (14:00-15:30, only if accounts still unapplied)
     if pref["close_today"] and 840 <= hm <= 930:
         for i in ipos_:
@@ -4921,7 +5108,7 @@ def smart_alerts():
                 applied = sum(1 for a in apps_ if a["ipo_id"] == i["id"])
                 if applied < accs_active:
                     fire(f"close2:{i['id']}", f"⏰ Last call — {i['name'][:24]} closes today",
-                         f"only {applied}/{accs_active} accounts applied")
+                         f"only {applied}/{accs_active} accounts applied", kind="urgent")
     # 1e) TPIN authorisation — listing-day morning at ~08:00 (his ask). Without it
     #     the shares cannot be sold, so this is the one reminder that must not slip.
     if pref["listing"] and 475 <= hm <= 500:
@@ -4943,7 +5130,7 @@ def smart_alerts():
                 if holders:
                     extra = (f" ({len(tpin_tagged)} tagged TPIN)" if tpin_tagged else "")
                     fire(f"tpin:{i['id']}", f"🔑 TPIN needed to sell today — {i['name'][:20]}",
-                         f"{', '.join(holders[:6])}{'…' if len(holders) > 6 else ''} — authorise before 09:55{extra}")
+                         f"{', '.join(holders[:6])}{'…' if len(holders) > 6 else ''} — authorise before 09:55{extra}", kind="urgent")
 
     # 2) REMOVED (fix #36): the 17:00 mandate nag and the 18:00 lists-tomorrow
     #    heads-up. Mandates ride the closing-day push; the listing-day push is
@@ -4963,7 +5150,7 @@ def smart_alerts():
                     and any(a["ipo_id"] == i["id"] for a in apps_)):
                 arrow = "📈" if g > old else "📉"
                 fire(f"gmp:{i['id']}", f"{arrow} {i['name'][:28]} GMP ₹{old:.0f} → ₹{g:.0f}",
-                     "You have applications here — grey market moved sharply.")
+                     "You have applications here — grey market moved sharply.", kind="auto")
     if snap_changed:
         kv_set("gmp_snap", json.dumps(snap))
     if changed_log:

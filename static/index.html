@@ -286,6 +286,18 @@ main{padding-bottom:8px}
     </div>
     <div id="notif-prefs" class="mut" style="font-size:12px;padding-top:6px">loading…</div>
     <div class="mut" style="font-size:10.5px;padding-top:7px">🧘 Manners always on: repeat alerts replace themselves • max 1 push / 45 min • max 8 / day • allotment repeats are never re-sent</div>
+    <div style="border-top:1px solid var(--line);margin-top:12px;padding-top:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <b style="font-size:12.5px">✈️ Telegram (second channel)</b>
+        <span class="mut" style="font-size:10.5px" id="tg-status">checking…</span>
+      </div>
+      <div class="mut" style="font-size:10.5px;padding:4px 0 8px">
+        Phone push can be delayed when the phone is asleep. Telegram lands in a chat that survives
+        sleep, Doze and app-closing — and it keeps the message on their servers, so you can still
+        read it hours later. Results go to BOTH channels.
+      </div>
+      <div id="tg-body"></div>
+    </div>
   </div>
 </div>
 <div id="toast"></div>
@@ -1465,10 +1477,63 @@ window.prefToggle=async(k)=>{
   loadNotifPrefs();
   const lbl=(NOTIF_CATS.find(c=>c[0]===k)||[])[1]||k;
   toast(`${lbl.replace(/^[^ ]+ /,'')}: ${NP[k]?'ON ✅':'OFF'}`);};
+let TG={ready:false};
+async function loadTelegram(){
+  const box=document.getElementById('tg-body'), st=document.getElementById('tg-status');
+  if(!box) return;
+  try{TG=await api('/api/telegram');}catch(e){st.textContent='unavailable';return;}
+  if(TG.ready){
+    st.innerHTML='<b style="color:var(--acc)">connected ✅</b>';
+    box.innerHTML=`
+      <div class="mut" style="font-size:11px;padding-bottom:6px">Chat: <b>${TG.chat_id}</b>${TG.last_ok?` • last delivered ${TG.last_ok}`:''}</div>
+      ${TG.last_fail&&TG.last_fail.err?`<div style="font-size:10.5px;color:#ef4444;padding-bottom:6px">Last failure: ${TG.last_fail.err} (${TG.last_fail.at})</div>`:''}
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn sm" onclick="tgTest()">Send test message</button>
+        <button class="btn sm ghost" onclick="tgDisconnect()">Disconnect</button>
+      </div>`;
+    return;
+  }
+  st.textContent=TG.token_set?'token saved — finish setup':'not connected';
+  box.innerHTML=`
+    <div class="mut" style="font-size:11px;line-height:1.7;padding-bottom:8px">
+      1. In Telegram, message <b>@BotFather</b> → <code>/newbot</code> → copy the token it gives you.<br>
+      2. Paste it below and save.<br>
+      3. Send <b>/start</b> to your new bot, then tap <b>Detect my chat</b>.<br>
+      4. Send a test message.
+    </div>
+    <input id="tg-token" style="width:100%;margin-bottom:8px" autocomplete="off" spellcheck="false" placeholder="123456789:AA...bot token" value="" placeholder="${TG.token_set?'saved: '+TG.token_hint+' — paste a new token to replace':'123456789:AA...bot token'}">
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn sm" onclick="tgSaveToken()">Save token</button>
+      <button class="btn sm ghost" onclick="tgDetect()">Detect my chat</button>
+    </div>
+    <div id="tg-found" style="padding-top:8px"></div>`;
+}
+window.tgSaveToken=async()=>{
+  const v=(document.getElementById('tg-token').value||'').trim();
+  if(!v) return toast('Paste the token first',1);
+  try{await api('/api/telegram/config','POST',{token:v});}catch(e){return toast('Could not save',1);}
+  toast('Token saved — now send /start to your bot');loadTelegram();};
+window.tgDetect=async()=>{
+  const box=document.getElementById('tg-found');
+  box.innerHTML='<span class="mut" style="font-size:11px">asking Telegram…</span>';
+  let r;try{r=await api('/api/telegram/updates','POST',{});}catch(e){box.innerHTML=`<span style="font-size:11px;color:#ef4444">${(e&&e.message)||'failed'}</span>`;return;}
+  if(!r.found||!r.found.length){box.innerHTML=`<span class="mut" style="font-size:11px">${r.hint}</span>`;return;}
+  box.innerHTML=r.found.map(f=>`<div style="display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px dashed var(--line)">
+      <div style="flex:1;font-size:12px"><b>${f.name}</b> <span class="mut">${f.chat_id}</span></div>
+      <button class="btn sm" onclick="tgPick('${f.chat_id}')">Use this</button></div>`).join('');};
+window.tgPick=async(id)=>{
+  try{await api('/api/telegram/config','POST',{chat_id:id});}catch(e){return toast('Could not save',1);}
+  toast('Telegram connected ✅');loadTelegram();setTimeout(()=>tgTest(),400);};
+window.tgTest=async()=>{
+  try{await api('/api/telegram/test','POST',{});toast('Test sent — check Telegram');}
+  catch(e){toast('Telegram rejected it — check the chat id',1);}loadTelegram();};
+window.tgDisconnect=async()=>{
+  try{await api('/api/telegram/config','POST',{clear:true});}catch(e){return toast('Could not clear',1);}
+  toast('Telegram disconnected');loadTelegram();};
 window.toggleAlerts=()=>{
   const d=document.getElementById('alert-drawer');d.classList.toggle('show');
   if(d.classList.contains('show')){ // mark all seen
-    loadNotifPrefs();
+    loadNotifPrefs();loadTelegram();
     api('/api/alerts').then(r=>{r.alerts.forEach(a=>seenAlerts.add(a.kind+'|'+a.title+'|'+a.detail));
       localStorage.setItem('seenAlerts',JSON.stringify([...seenAlerts].slice(-500)));
       document.getElementById('bell-count').style.display='none';});}};
