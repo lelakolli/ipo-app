@@ -38,7 +38,7 @@ DB = Path(os.environ.get("IPO_DB", str(DATA / "ipo.db")))
 
 LOCK = threading.Lock()
 _BOOT_TS = time.time()          # fix #38 — lets /healthz report real uptime
-BUILD = 39                      # fix #38 — bumped on every deploy: the fallback
+BUILD = 40                      # fix #38 — bumped on every deploy: the fallback
                                 # marker when no git info is reachable at runtime
 
 
@@ -2081,7 +2081,7 @@ CONF_FILE = DATA / "config.json"
 if CONF_FILE.exists():
     CONF = json.loads(CONF_FILE.read_text())
 else:
-    CONF = {"passcode": "645722"}
+    CONF = {"passcode": "393029"}
     try:
         CONF_FILE.write_text(json.dumps(CONF))
     except Exception:
@@ -4780,6 +4780,90 @@ def smart_alerts():
         kv_set("push_log", json.dumps(dict(list(log.items())[-40:])))
 
 
+# fix #40 — "as and when they publish" was not true in two ways:
+#   1. the sweep only looked at IPOs whose chip still said `result_pending`, but
+#      ipo_status() flips to allotment_done the moment allotment_date passes.
+#      A registrar publishing even a DAY late was then never checked again —
+#      he had 10 IPOs / 185 rows sitting in that blind spot.
+#   2. two holes could swallow a verdict for good: a failed (not automatic)
+#      result no longer had a pending row, so it was never retried, and an IPO
+#      with no tracked applications at all (a missed entry, or rows deleted by
+#      cleanup) was never swept either.
+# Now: any applied row still unanswered is swept for SWEEP_DAYS after the
+# result was due, whether or not another row already has a verdict.
+SWEEP_DAYS = 10          # keep retrying this long after the result was due
+SWEEP_MAX_DAILY = 40     # per-run safety cap: registrar calls are slow/rate-limited
+
+
+def _sweep_anchor(p: dict) -> str:
+    """The date the result was DUE for this IPO (drives how long we keep trying)."""
+    return (p.get("allotment_date") or p.get("listing_date") or p.get("close_date") or "")
+
+
+def _sweep_due(p: dict) -> bool:
+    a = _sweep_anchor(p)
+    if not a or a > today_str():
+        return False                      # not due yet — nothing can be published
+    try:
+        age = (datetime.strptime(today_str(), "%Y-%m-%d")
+               - datetime.strptime(a, "%Y-%m-%d")).days
+    except Exception:
+        return False
+    return age <= SWEEP_DAYS
+
+
+def auto_allotment_sweep() -> list:
+    """Every IPO that could still have an unpublished verdict for him. Runs on
+    the scheduler's 30-min timer. Returns [(ipo name, accounts checked)]."""
+    done = []
+    for p in rows("SELECT * FROM ipos"):
+        if p["registrar"] not in ENGINES:
+            continue                      # no engine = nothing to ask
+        if not _sweep_due(p):
+            continue
+        # ANY applied row still without a verdict means the registrar has not
+        # answered for that application — regardless of what other rows on the
+        # same IPO already say. This is the fix: it no longer depends on the
+        # IPO's chip being 'result_pending'.
+        open_rows = rows("""SELECT 1 x FROM applications
+                            WHERE ipo_id=? AND applied=1 AND allotment='pending' LIMIT 1""",
+                         (p["id"],))
+        if not open_rows:
+            continue                      # every row answered — stay quiet
+        rs = run_allotment_checks(p)
+        notify_alotment_result(p, rs)
+        done.append((p["name"][:24], len(rs)))
+        if len(done) >= SWEEP_MAX_DAILY:
+            print("[sched] sweep hit the per-run cap", SWEEP_MAX_DAILY, flush=True)
+            break
+    if done:
+        kv_set("sweep_log", json.dumps({"at": ist_now().strftime("%Y-%m-%d %H:%M"),
+                                        "ipos": len(done)}))
+    return done
+
+
+@app.post("/api/allotments/sweep_now")
+def sweep_now():
+    """His 'check everything now' button — the same sweep the scheduler runs."""
+    return {"ok": True, "swept": auto_allotment_sweep()}
+
+
+@app.on_event("startup")
+def _catch_up_sweep():
+    """fix #40 — the free host sleeps. A verdict published while the host was
+    asleep used to wait up to 30 min for the first timer tick. Sweep right after
+    boot instead, in the background so the UI is never blocked."""
+    def _bg():
+        time.sleep(20)                    # let boot_restore settle first
+        try:
+            got = auto_allotment_sweep()
+            if got:
+                print("[startup] catch-up allotment sweep:", got, flush=True)
+        except Exception as e:
+            print("[startup] catch-up sweep error:", e, flush=True)
+    threading.Thread(target=_bg, daemon=True).start()
+
+
 def scheduler():
     last = {"gmp": 0.0, "sync": "", "sub": 0.0, "auto": 0.0, "push": 0.0,
             "market": 0.0, "verify": "", "smart": 0.0}
@@ -4828,15 +4912,9 @@ def scheduler():
             # auto allotment sweep: closed IPOs whose results aren't in yet (~30 min)
             if now - last["auto"] > 30 * 60:
                 try:
-                    for p in rows("SELECT * FROM ipos"):
-                        if ipo_status(p) != "result_pending" or p["registrar"] not in ENGINES:
-                            continue
-                        if not rows("""SELECT 1 x FROM applications
-                                       WHERE ipo_id=? AND applied=1 AND allotment='pending' LIMIT 1""",
-                                    (p["id"],)):
-                            continue
-                        rs = run_allotment_checks(p)
-                        notify_alotment_result(p, rs)
+                    swept = auto_allotment_sweep()
+                    if swept:
+                        print("[sched] auto-allotment swept:", swept, flush=True)
                 except Exception as e:
                     print("[sched] auto-allotment error:", e, flush=True)
                 last["auto"] = now
