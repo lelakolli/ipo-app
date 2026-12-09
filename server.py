@@ -38,7 +38,7 @@ DB = Path(os.environ.get("IPO_DB", str(DATA / "ipo.db")))
 
 LOCK = threading.Lock()
 _BOOT_TS = time.time()          # fix #38 — lets /healthz report real uptime
-BUILD = 42                      # fix #38 — bumped on every deploy: the fallback
+BUILD = 43                      # fix #38 — bumped on every deploy: the fallback
                                 # marker when no git info is reachable at runtime
 
 
@@ -2119,7 +2119,7 @@ CONF_FILE = DATA / "config.json"
 if CONF_FILE.exists():
     CONF = json.loads(CONF_FILE.read_text())
 else:
-    CONF = {"passcode": "705404"}
+    CONF = {"passcode": "421488"}
     try:
         CONF_FILE.write_text(json.dumps(CONF))
     except Exception:
@@ -4532,6 +4532,10 @@ def flush_undelivered_verdicts() -> list:
     if done:
         kv_set("push_last_delivery", json.dumps({"at": ist_now().strftime("%Y-%m-%d %H:%M"),
                                                  "retried": done}))
+        try:
+            schedule_backup()      # fix #42b: kv queue changes must survive a restart
+        except Exception:
+            pass
     return done
 
 
@@ -5012,6 +5016,16 @@ def auto_allotment_sweep() -> list:
     if done:
         kv_set("sweep_log", json.dumps({"at": ist_now().strftime("%Y-%m-%d %H:%M"),
                                         "ipos": len(done)}))
+        # fix #42b (durability): verdicts are written by the SCHEDULER, which
+        # never returns an HTTP response — and schedule_backup() is triggered
+        # from the HTTP middleware. So a verdict committed by a sweep could sit
+        # unbacked-up until the next UI write, and a free-host restart would
+        # restore the older backup and ROLL IT BACK (seen live: app-only pushes
+        # and no verdict). Any sweep that touched the DB schedules a push now.
+        try:
+            schedule_backup()
+        except Exception as e:
+            print("[sched] backup schedule failed:", e, flush=True)
     return done
 
 
