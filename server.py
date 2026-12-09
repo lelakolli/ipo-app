@@ -38,7 +38,7 @@ DB = Path(os.environ.get("IPO_DB", str(DATA / "ipo.db")))
 
 LOCK = threading.Lock()
 _BOOT_TS = time.time()          # fix #38 — lets /healthz report real uptime
-BUILD = 44                      # fix #38 — bumped on every deploy: the fallback
+BUILD = 45                      # fix #38 — bumped on every deploy: the fallback
                                 # marker when no git info is reachable at runtime
 
 
@@ -2002,12 +2002,35 @@ def compute_alerts():
                            "detail": f"{a['holder']} — {ipo['name']} • ₹{a['amount']:,.0f}"})
     for ipo in ipos:
         st = ipo_status(ipo)
-        if ipo.get("allotment_date") and ipo["allotment_date"] <= t and st == "result_pending":
-            pending_n = sum(1 for a in apps if a["ipo_id"] == ipo["id"] and a["allotment"] == "pending")
-            if pending_n:
+        # fix #45 — this card read "Allotment check due" (sev HIGH) for ANY
+        # IPO with an unanswered row, and shouted at the same volume for results
+        # that were months old. Two problems: 10 of his IPOs (Knack, Kusumgar,
+        # Caliber, Indo-MIM, Molbio, Milky Mist, Shiprocket, Gaja, Skyways,
+        # Karamtara — 75 rows) sat in the drawer as high-severity items forever,
+        # and once the sweep gave up on them (SWEEP_DAYS) they went INVISIBLE
+        # instead — the rows still looked 'pending' with nothing saying why.
+        # Now: fresh and actionable = HIGH. Past the retry window = LOW hygiene
+        # note that says plainly "confirm on Groww". Nothing is silently dropped.
+        anchor = ipo.get("allotment_date") or ""
+        pending_n = sum(1 for a in apps
+                        if a["ipo_id"] == ipo["id"] and a["allotment"] == "pending")
+        if anchor and anchor <= t and pending_n:
+            # NOTE: deliberately NOT gated on st == "result_pending". ipo_status()
+            # reports "allotment_done" for an issue whose allotment date has
+            # passed with nothing decided, so the day AFTER allotment an
+            # unanswered IPO used to stop being flagged at all — even while the
+            # sweep was still retrying it for ten days. Freshness is what decides
+            # urgency, exactly like the sweep.
+            if _within_days(anchor, STALE_VERDICT_DAYS):
                 alerts.append({"sev": "high", "kind": "allotment", "ipo_id": ipo["id"],
                                "title": f"Allotment check due: {ipo['name']}",
                                "detail": f"{pending_n} application(s) still pending — run auto-check ({ipo['registrar']})"})
+            elif not _within_days(anchor, SWEEP_DAYS):
+                alerts.append({"sev": "low", "kind": "stale_verdict", "ipo_id": ipo["id"],
+                               "title": f"Unconfirmed result: {ipo['name']}",
+                               "detail": f"{pending_n} row(s) unanswered since {anchor} — auto-retry "
+                                         f"stopped after {SWEEP_DAYS} days. Confirm on Groww, then clear "
+                                         f"it from the IPO row (nothing is deleted)"})
         if ipo.get("listing_date") == t:
             open_pos = [a for a in apps if a["ipo_id"] == ipo["id"] and a["allotment"] == "allotted"
                         and (a["allotted_qty"] or 0) > (a["sell_qty"] or 0)]
@@ -2119,7 +2142,7 @@ CONF_FILE = DATA / "config.json"
 if CONF_FILE.exists():
     CONF = json.loads(CONF_FILE.read_text())
 else:
-    CONF = {"passcode": "393038"}
+    CONF = {"passcode": "908997"}
     try:
         CONF_FILE.write_text(json.dumps(CONF))
     except Exception:
@@ -4825,7 +4848,11 @@ def smart_alerts():
         return log.get(key) != today
 
     ipos_ = rows("SELECT * FROM ipos")
-    apps_ = rows("SELECT * FROM applications WHERE applied=1")
+    # fix #45: carry the holder — the TPIN reminder now names the accounts
+    # holding unsold shares, and applications has no holder column of its own.
+    apps_ = rows("""SELECT a.*, ac.holder, ac.auth_mode FROM applications a
+                    LEFT JOIN accounts ac ON ac.id=a.account_id
+                    WHERE a.applied=1""")
     accs_active = len(rows("SELECT 1 x FROM accounts WHERE active=1"))
 
     def fire(key, title, body):
@@ -4898,18 +4925,25 @@ def smart_alerts():
     # 1e) TPIN authorisation — listing-day morning at ~08:00 (his ask). Without it
     #     the shares cannot be sold, so this is the one reminder that must not slip.
     if pref["listing"] and 475 <= hm <= 500:
-        tpin_acc = {r["id"]: r["holder"] for r in rows("SELECT id, holder, auth_mode FROM accounts WHERE active=1")
-                    if (r.get("auth_mode") or "").upper() == "TPIN"}
-        if tpin_acc:
-            for i in ipos_:
-                if i.get("listing_date") == today and once(f"tpin:{i['id']}"):
-                    who = sorted({tpin_acc[a["account_id"]] for a in apps_
+        # fix #45 — this alert used to require accounts.auth_mode == "TPIN", so
+        # with all 17 accounts untagged (his live state) it had NOBODY to name
+        # and stayed silent: dead code for the whole portfolio. The gate was
+        # wrong on the concept too — CDSL TPIN is needed to sell ANY allotted
+        # share regardless of how an account is tagged. It now names every
+        # account holding unsold shares on listing day, and still marks whoever
+        # is tagged TPIN. An account with no shares to sell is deliberately
+        # NOT named (no noise about accounts with nothing at stake).
+        tpin_tagged = {r["id"] for r in rows("SELECT id, auth_mode FROM accounts WHERE active=1")
+                       if (r.get("auth_mode") or "").upper() == "TPIN"}
+        for i in ipos_:
+            if i.get("listing_date") == today and once(f"tpin:{i['id']}"):
+                holders = sorted({a["holder"] for a in apps_
                                   if a["ipo_id"] == i["id"] and a.get("allotment") == "allotted"
-                                  and (a.get("allotted_qty") or 0) > (a.get("sell_qty") or 0)
-                                  and a["account_id"] in tpin_acc})
-                    if who:
-                        fire(f"tpin:{i['id']}", f"🔑 TPIN needed to sell today — {i['name'][:20]}",
-                             f"{', '.join(who[:6])}{'…' if len(who) > 6 else ''} — authorise before 09:55")
+                                  and (a.get("allotted_qty") or 0) > (a.get("sell_qty") or 0)})
+                if holders:
+                    extra = (f" ({len(tpin_tagged)} tagged TPIN)" if tpin_tagged else "")
+                    fire(f"tpin:{i['id']}", f"🔑 TPIN needed to sell today — {i['name'][:20]}",
+                         f"{', '.join(holders[:6])}{'…' if len(holders) > 6 else ''} — authorise before 09:55{extra}")
 
     # 2) REMOVED (fix #36): the 17:00 mandate nag and the 18:00 lists-tomorrow
     #    heads-up. Mandates ride the closing-day push; the listing-day push is
@@ -4948,6 +4982,20 @@ def smart_alerts():
 # Now: any applied row still unanswered is swept for SWEEP_DAYS after the
 # result was due, whether or not another row already has a verdict.
 SWEEP_DAYS = 10          # keep retrying this long after the result was due
+# fix #45 — how long an unanswered verdict stays "fresh" enough to be a HIGH
+# "allotment check due" item. Beyond this it is data hygiene, not news.
+STALE_VERDICT_DAYS = 30
+
+
+def _within_days(date_str: str, days: int) -> bool:
+    """True if date_str is at most `days` old (blank/unparseable -> False)."""
+    if not date_str:
+        return False
+    try:
+        return (datetime.strptime(today_str(), "%Y-%m-%d")
+                - datetime.strptime(str(date_str)[:10], "%Y-%m-%d")).days <= days
+    except Exception:
+        return False
 SWEEP_MAX_DAILY = 40     # per-run safety cap: registrar calls are slow/rate-limited
 
 
