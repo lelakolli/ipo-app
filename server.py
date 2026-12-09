@@ -38,7 +38,7 @@ DB = Path(os.environ.get("IPO_DB", str(DATA / "ipo.db")))
 
 LOCK = threading.Lock()
 _BOOT_TS = time.time()          # fix #38 — lets /healthz report real uptime
-BUILD = 38                      # fix #38 — bumped on every deploy: the fallback
+BUILD = 39                      # fix #38 — bumped on every deploy: the fallback
                                 # marker when no git info is reachable at runtime
 
 
@@ -2081,7 +2081,7 @@ CONF_FILE = DATA / "config.json"
 if CONF_FILE.exists():
     CONF = json.loads(CONF_FILE.read_text())
 else:
-    CONF = {"passcode": "792454"}
+    CONF = {"passcode": "645722"}
     try:
         CONF_FILE.write_text(json.dumps(CONF))
     except Exception:
