@@ -38,7 +38,7 @@ DB = Path(os.environ.get("IPO_DB", str(DATA / "ipo.db")))
 
 LOCK = threading.Lock()
 _BOOT_TS = time.time()          # fix #38 — lets /healthz report real uptime
-BUILD = 40                      # fix #38 — bumped on every deploy: the fallback
+BUILD = 41                      # fix #38 — bumped on every deploy: the fallback
                                 # marker when no git info is reachable at runtime
 
 
@@ -647,10 +647,26 @@ def _push_gate(kind: str, title: str) -> bool:
     return True
 
 
+# fix #41 — THE reason a push could vanish with no error anywhere:
+# pywebpush's `webpush()` defaults to **ttl=0**, which the Push spec defines as
+# "deliver immediately or DISCARD". If the phone is asleep, off-screen, in
+# battery saver or briefly offline, the message is dropped by the push service
+# itself — no exception here, nothing in our logs. His words: "i didn't
+# recognised, i'm off screen". Now every push carries an explicit TTL:
+#   urgent news (a verdict, the manual test)  12 h   — must survive the night
+#   chatter (GMP swing, new-IPO batch)         1 h   — stale chatter is noise
+# Urgency is set to "high" only for the manual test (it should buzz now); real
+# news keeps "normal" so it stays subject to Android's own quiet behaviour.
+PUSH_TTL_URGENT = 12 * 3600
+PUSH_TTL_AUTO = 1 * 3600
+
+
 def send_push(title: str, body: str = "", url: str = "/", kind: str = "auto"):
     """Fire a push notification to every subscribed device. Never raises.
-    kind: 'test' (manual tap — no rules) / 'urgent' (fresh verdict — skips the
-    45-min gap, respects quiet hours + a slack cap) / 'auto' (all rules)."""
+    kind: 'test' (manual tap — no rules) / 'urgent' (fresh verdict — never
+    counted away, held overnight) / 'auto' (all rules).
+    Returns True only if at least ONE device actually accepted the message —
+    callers rely on that to decide whether the news has really been delivered."""
     if kind != "test" and not _push_gate(kind, title):
         return False
     try:
@@ -659,25 +675,41 @@ def send_push(title: str, body: str = "", url: str = "/", kind: str = "auto"):
         print("[push] pywebpush not installed — skipping", flush=True)
         return False
     subs = rows("SELECT * FROM push_subs")
+    if not subs:
+        print("[push] no subscribed devices", flush=True)
+        return False
     # stable per-title tag: a re-sent alert REPLACES itself in the shade
     # instead of stacking (distinct alerts still stack separately)
-    tag = "ipo-" + re.sub(r"[^a-z0-9]+", "-", (title or "").lower()).strip("-")[:40]
-    dead = []
-    for s in subs:
+    tag = "ipo-" + re.sub(r"[^a-z0-9]+", "-", (title or "").lower()).strip()[:40]
+    ttl = PUSH_TTL_URGENT if kind in ("urgent", "test") else PUSH_TTL_AUTO
+    headers = {"Urgency": "high"} if kind == "test" else None
+    dead, stale, ok_n, last_err = [], [], 0, ""
+    for s2 in subs:
         try:
-            webpush(subscription_info=json.loads(s["sub_json"]),
+            webpush(subscription_info=json.loads(s2["sub_json"]),
                     data=json.dumps({"title": title, "body": body, "url": url, "tag": tag}),
                     vapid_private_key=vapid_keys()[1],
-                    vapid_claims={"sub": VAPID_SUB}, timeout=12)
+                    vapid_claims={"sub": VAPID_SUB}, ttl=ttl, headers=headers, timeout=12)
+            ok_n += 1
         except Exception as e:
-            print(f"[push] failed ({str(e)[:70]})", flush=True)
-            if "410" in str(e) or "404" in str(e):
-                dead.append(s["id"])
+            last_err = str(e)[:120]
+            code = getattr(getattr(e, "response", None), "status_code", None)
+            print(f"[push] failed ({code or '?'}) {last_err[:70]}", flush=True)
+            if code in (404, 410) or "410" in str(e) or "404" in str(e):
+                dead.append(s2["id"])          # subscription is gone for good
+            elif code in (401, 403):
+                stale.append(s2["id"])         # VAPID mismatch — re-subscribe needed
     for i in dead:
         run("DELETE FROM push_subs WHERE id=?", (i,))
-    if subs:
-        print(f"[push] sent to {len(subs) - len(dead)}/{len(subs)} devices: {title[:40]}", flush=True)
-    return bool(subs)
+    if stale:
+        kv_set("push_stale_subs", json.dumps({"ids": stale,
+                                              "at": ist_now().strftime("%Y-%m-%d %H:%M")}))
+        print(f"[push] {len(stale)} device(s) rejected our VAPID key — re-subscribe needed", flush=True)
+    if not ok_n:
+        kv_set("push_last_fail", json.dumps({"title": title[:60], "err": last_err,
+                                             "at": ist_now().strftime("%Y-%m-%d %H:%M")}))
+    print(f"[push] sent to {ok_n}/{len(subs)} devices: {title[:40]}", flush=True)
+    return ok_n > 0
 
 
 def morning_brief():
@@ -2081,7 +2113,7 @@ CONF_FILE = DATA / "config.json"
 if CONF_FILE.exists():
     CONF = json.loads(CONF_FILE.read_text())
 else:
-    CONF = {"passcode": "393029"}
+    CONF = {"passcode": "642735"}
     try:
         CONF_FILE.write_text(json.dumps(CONF))
     except Exception:
@@ -4394,24 +4426,100 @@ def run_allotment_checks(ipo: dict, force: bool = False) -> list:
 def notify_alotment_result(ipo: dict, results: list):
     """The app's core promise: tell him the moment a verdict lands.
 
-    fix #29 — root cause of the silent BLS Polymers result: the `allotment`
-    pref was OFF (flipped earlier to chase the old nag), and this function
-    returned before sending anything. A WIN is never negotiable now — it
-    pushes even with the pref OFF. The pref only silences the noisy
-    "nobody got shares" message."""
+    fix #29 — a WIN is never negotiable: it pushes even with the `allotment`
+    pref OFF. The pref only silences the noisy "nobody got shares" message.
+
+    fix #41 — four holes closed here, all of which could swallow real news:
+      a) a WIN whose push failed was never retried (the verdict was already
+         committed, so `newly` was False on the next sweep) → kv `verdict_unsent`
+         remembers it and the next sweep re-pushes.
+      b) a WIN that landed during quiet hours was held and then announced by the
+         07:00 brief as "N other overnight note" — NEVER named as a win. → when
+         the gate holds a win, a 🏆 entry is recorded for the brief explicitly.
+      c) misses produced silence whenever the pref was off, with no re-attempt.
+      d) `newly` was the only re-notify trigger, so any transient delivery
+         failure lost the news permanently.
+    """
     decided = [r for r in results if r.get("status") in ("ok", "not_found") and r.get("newly")]
     if not decided:
         return False
     wins = [r for r in decided if r.get("status") == "ok"]
     if wins:
         names = ", ".join(f"{r['holder']} {r.get('allotted_qty') or ''}sh" for r in wins)
-        return bool(send_push(f"🏆 {ipo['name'][:26]} — YOU GOT ALLOTMENT!",
-                              f"✅ {names}  ({len(wins)}/{len(decided)} accounts allotted)", kind="urgent"))
+        title = f"🏆 {ipo['name'][:26]} — YOU GOT ALLOTMENT!"
+        body = f"✅ {names}  ({len(wins)}/{len(decided)} accounts allotted)"
+        sent = bool(send_push(title, body, kind="urgent"))
+        if sent:
+            _verdict_unsent_clear(ipo["id"])
+        else:
+            # (a) delivery failed or it was held for the 07:00 brief — either way
+            # the news has NOT reached him yet, so keep it pending
+            _verdict_unsent_add(ipo["id"], "win", title, body)
+        return sent
     if not push_prefs().get("allotment", True):
         return False
-    return bool(send_push(f"📢 {ipo['name'][:28]} — allotment out!",
-                          "No allotments this time — refunds will unblock in 1–2 days."
-                          f"  (0/{len(decided)} allotted)", kind="urgent"))
+    title = f"📢 {ipo['name'][:28]} — allotment out!"
+    body = ("No allotments this time — refunds will unblock in 1–2 days."
+            f"  (0/{len(decided)} allotted)")
+    sent = bool(send_push(title, body, kind="urgent"))
+    if sent:
+        _verdict_unsent_clear(ipo["id"])
+    else:
+        _verdict_unsent_add(ipo["id"], "miss", title, body)
+    return sent
+
+
+def _verdict_unsent_add(ipo_id, kind, title, body):
+    """A verdict we could not deliver yet. Retried by the scheduler until he has
+    actually been told (fix #41)."""
+    try:
+        pend = json.loads(kv_get("verdict_unsent", "{}") or "{}")
+    except Exception:
+        pend = {}
+    pend[str(ipo_id)] = {"kind": kind, "title": title[:70], "body": body[:160],
+                         "at": ist_now().strftime("%Y-%m-%d %H:%M")}
+    kv_set("verdict_unsent", json.dumps(pend))
+
+
+def _verdict_unsent_clear(ipo_id):
+    try:
+        pend = json.loads(kv_get("verdict_unsent", "{}") or "{}")
+    except Exception:
+        pend = {}
+    if pend.pop(str(ipo_id), None) is not None:
+        kv_set("verdict_unsent", json.dumps(pend))
+
+
+def flush_undelivered_verdicts() -> list:
+    """fix #41 — retry every verdict the phone never acknowledged. Quiet hours are
+    respected through the normal gate (a win held overnight is recorded as a 🏆
+    note so the 07:00 brief leads with it by name)."""
+    try:
+        pend = json.loads(kv_get("verdict_unsent", "{}") or "{}")
+    except Exception:
+        pend = {}
+    done = []
+    for ipo_id, p in list(pend.items()):
+        if _quiet_now() and push_prefs().get("quiet", True) and p.get("kind") == "win":
+            # do NOT retry loop overnight: leave it for the brief, which names it
+            _win_note_for_brief(p.get("title", ""))
+            continue
+        if send_push(p.get("title", ""), p.get("body", ""), kind="urgent"):
+            kv_set("verdict_unsent", json.dumps({k: v for k, v in pend.items() if k != ipo_id}))
+            done.append(ipo_id)
+    if done:
+        kv_set("push_last_delivery", json.dumps({"at": ist_now().strftime("%Y-%m-%d %H:%M"),
+                                                 "retried": done}))
+    return done
+
+
+def _win_note_for_brief(title: str):
+    """Make sure a held/failed WIN is announced AS a win by the morning brief."""
+    held = json.loads(kv_get("push_held", "[]") or "[]")
+    if not any(str(h.get("t", "")).startswith("\U0001F3C6") for h in held):
+        held.append({"t": title if title.startswith("\U0001F3C6") else "\U0001F3C6 " + title,
+                     "k": "urgent"})
+        kv_set("push_held", json.dumps(held[-20:]))
 
 
 @app.post("/api/ipos/{iid}/notify_result")
@@ -4602,18 +4710,24 @@ def push_new_alerts():
     for a in alerts:
         key = _alert_key(a)
         if key not in seen:
-            seen.add(key)
             if (allow_push and a.get("sev") == "high"
                     and a.get("kind") not in PUSH_NO_PUSH_KINDS):
                 fresh.append(a)
+            else:
+                seen.add(key)      # drawer-only kind: nothing to deliver, mark seen
     kv_set("seen_alerts", json.dumps(sorted(seen)[-400:]))
     if not fresh:
         return
+    # fix #41: a device that never accepted the message must not have its alert
+    # marked as seen — otherwise it is lost forever. Delivered ones are kept seen.
     if len(fresh) == 1:
-        send_push(fresh[0]["title"], fresh[0]["detail"])
+        ok = send_push(fresh[0]["title"], fresh[0]["detail"])
     else:
-        send_push(f"🔔 {len(fresh)} new IPO alerts",
-                  " • ".join(a["title"] for a in fresh[:3]) + ("…" if len(fresh) > 3 else ""))
+        ok = send_push(f"🔔 {len(fresh)} new IPO alerts",
+                       " • ".join(a["title"] for a in fresh[:3]) + ("…" if len(fresh) > 3 else ""))
+    if ok:
+        seen.update(_alert_key(a) for a in fresh)
+    kv_set("seen_alerts", json.dumps(sorted(seen)[-400:]))
 
 
 # fix #36 defaults = his list. gmp_swing defaults OFF (not on his list; the
@@ -4678,10 +4792,15 @@ def smart_alerts():
     accs_active = len(rows("SELECT 1 x FROM accounts WHERE active=1"))
 
     def fire(key, title, body):
+        """fix #41 — only record the alert as SENT if a device accepted it.
+        The old code logged first and asked questions never, so an alert blocked
+        by the daily cap or held overnight was marked done and never repeated."""
         nonlocal changed_log
-        send_push(title, body)
-        log[key] = today
-        changed_log = True
+        if send_push(title, body):
+            log[key] = today
+            changed_log = True
+        else:
+            print(f"[push] not marked sent (blocked/held): {title[:50]}", flush=True)
 
     # 0) fix #35 — NEW IPO announced. Fires once per IPO, ever (not once a day),
     #    batched into a single push so the 45-minute pacing gate cannot swallow
@@ -4795,6 +4914,33 @@ SWEEP_DAYS = 10          # keep retrying this long after the result was due
 SWEEP_MAX_DAILY = 40     # per-run safety cap: registrar calls are slow/rate-limited
 
 
+# fix #41 — the company-list caches are per-registrar and last 30 minutes. A
+# sweep runs every 30 min, so it used to be able to ask a list that did NOT yet
+# contain an IPO the registrar had just published ("not in MUFG live list yet")
+# and slip a full cycle. Rather than forcing a fresh call per IPO (which would
+# hammer the portal N times a run), refresh each needed list exactly ONCE per
+# sweep, then let the per-IPO checks read the warmed cache.
+_COMPANY_LIST_REFRESH = {
+    "MUFG / Link Intime": mufg_companies,
+    "Bigshare": bigshare_companies,
+    "KFin": kfin_companies,
+    "Cameo": cameo_companies,
+}
+
+
+def _warm_company_lists(registrars) -> None:
+    """Refresh the company list for each registrar this sweep is about to use."""
+    for reg in sorted(set(registrars)):
+        key = {"Link Intime": "MUFG / Link Intime"}.get(reg, reg)
+        fn = _COMPANY_LIST_REFRESH.get(key)
+        if not fn:
+            continue
+        try:
+            fn(force=True)
+        except Exception as e:
+            print(f"[sched] company-list refresh failed ({reg}): {str(e)[:60]}", flush=True)
+
+
 def _sweep_anchor(p: dict) -> str:
     """The date the result was DUE for this IPO (drives how long we keep trying)."""
     return (p.get("allotment_date") or p.get("listing_date") or p.get("close_date") or "")
@@ -4815,7 +4961,7 @@ def _sweep_due(p: dict) -> bool:
 def auto_allotment_sweep() -> list:
     """Every IPO that could still have an unpublished verdict for him. Runs on
     the scheduler's 30-min timer. Returns [(ipo name, accounts checked)]."""
-    done = []
+    todo = []
     for p in rows("SELECT * FROM ipos"):
         if p["registrar"] not in ENGINES:
             continue                      # no engine = nothing to ask
@@ -4830,6 +4976,11 @@ def auto_allotment_sweep() -> list:
                          (p["id"],))
         if not open_rows:
             continue                      # every row answered — stay quiet
+        todo.append(p)
+    # fix #41: one fresh company list per registrar per sweep (see above)
+    _warm_company_lists([p["registrar"] for p in todo])
+    done = []
+    for p in todo:
         rs = run_allotment_checks(p)
         notify_alotment_result(p, rs)
         done.append((p["name"][:24], len(rs)))
@@ -4866,7 +5017,7 @@ def _catch_up_sweep():
 
 def scheduler():
     last = {"gmp": 0.0, "sync": "", "sub": 0.0, "auto": 0.0, "push": 0.0,
-            "market": 0.0, "verify": "", "smart": 0.0}
+            "market": 0.0, "verify": "", "smart": 0.0, "flush": 0.0}
     while True:
         try:
             time.sleep(45)  # let the web server boot first
@@ -4910,6 +5061,16 @@ def scheduler():
                 print("[sched] IPO sync:", res, flush=True)
                 last["sync"] = today_str()
             # auto allotment sweep: closed IPOs whose results aren't in yet (~30 min)
+            # fix #41: any verdict the phone never acknowledged is retried first
+            # (a silent loss is worse than a late push). Cheap: kv read only.
+            if now - last.get("flush", 0.0) > 10 * 60:
+                try:
+                    got = flush_undelivered_verdicts()
+                    if got:
+                        print("[sched] re-pushed undelivered verdicts:", got, flush=True)
+                except Exception as e:
+                    print("[sched] flush error:", e, flush=True)
+                last["flush"] = now
             if now - last["auto"] > 30 * 60:
                 try:
                     swept = auto_allotment_sweep()
